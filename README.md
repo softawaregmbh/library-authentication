@@ -158,6 +158,24 @@ services
     .AddHttpMessageHandler<ApiKeyDelegatingHandler>();
 ```
 
+
+#### Signature version 2
+
+By default the handler signs the request with the original format (version 1), which every server version accepts.
+Servers with `softaware.Authentication.Hmac.AspNetCore` 5.2.0 or later also accept version 2, which separates the signed values
+and also signs the hashing algorithms. Use it once all servers you call are updated:
+
+```csharp
+new HttpClient(new ApiKeyDelegatingHandler(
+    appId,
+    apiKey,
+    HmacHashingMethod.HMACSHA256,
+    RequestBodyHashingMethod.SHA256,
+    HmacSignatureVersion.V2));
+```
+
+The server accepts both versions, so clients can switch one at a time.
+
 ### Generate HMAC AppId and ApiKey
 
 To generate an API Key, the following simple Console Application can be used.
@@ -257,3 +275,12 @@ app.UseAuthentication();
 ```
 
 To generate an URL with a Shared Access Signature, inject the `SasTokenUrlGenerator` and call the `GenerateSasTokenQueryStringAsync(...)` method for getting the SAS query string or `GenerateSasTokenUriAsync(...)` method to receive the full SAS URI.
+
+#### Token versions
+
+Since `softaware.Authentication.SasToken` 1.2.0, `SasTokenUrlGenerator` issues version 2 tokens (`sv=2`), whose signature covers exactly one path and one set of query parameters.
+Version 1 tokens issued by earlier versions are still accepted until they expire. Servers running an earlier version of the library do not accept version 2 tokens, so update the validating side first if the generating and validating applications are deployed separately.
+
+#### Claims from query parameters
+
+`ClaimsQueryParameters` only takes claim values from query parameters that are covered by the signature. With `AllowAdditionalQueryParameters`, pass the claim parameters to the generator so they are listed in `sp`; parameters appended to the URL afterwards are ignored for claims.

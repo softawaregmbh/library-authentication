@@ -67,13 +67,15 @@ namespace softaware.Authentication.Basic.AspNetCore
         {
             var result = new ValidationResult();
 
-            if (this.Request.Headers.TryGetValue("Authorization", out var header))
+            // Malformed headers must result in a failed authentication, not in an exception (HTTP 500).
+            if (this.Request.Headers.TryGetValue("Authorization", out var header) &&
+                AuthenticationHeaderValue.TryParse(header.ToString(), out var authenticationHeader))
             {
-                var authenticationHeader = AuthenticationHeaderValue.Parse(header);
-                if (this.Options.AuthenticationScheme.Equals(authenticationHeader.Scheme, StringComparison.OrdinalIgnoreCase))
+                if (this.Options.AuthenticationScheme.Equals(authenticationHeader.Scheme, StringComparison.OrdinalIgnoreCase) &&
+                    TryFromBase64String(authenticationHeader.Parameter, out var decodedBytes))
                 {
                     // Decode from Base64 to string
-                    var decodedUsernamePassword = Encoding.UTF8.GetString(Convert.FromBase64String(authenticationHeader.Parameter));
+                    var decodedUsernamePassword = Encoding.UTF8.GetString(decodedBytes);
 
                     var indexOfFirstColon = decodedUsernamePassword.IndexOf(':');
                     if (indexOfFirstColon == -1)
@@ -93,6 +95,26 @@ namespace softaware.Authentication.Basic.AspNetCore
             }
 
             return result;
+        }
+
+        private static bool TryFromBase64String(string value, out byte[] bytes)
+        {
+            bytes = null;
+
+            if (string.IsNullOrEmpty(value))
+            {
+                return false;
+            }
+
+            try
+            {
+                bytes = Convert.FromBase64String(value);
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
         }
     }
 }

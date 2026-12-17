@@ -7,6 +7,7 @@ using softaware.Authentication.SasToken.AspNetCore.Test;
 using softaware.Authentication.SasToken.Generators;
 using softaware.Authentication.SasToken.KeyProvider;
 using softaware.Authentication.SasToken.Models;
+using softaware.Authentication.SasToken.Validators;
 
 namespace softaware.Authentication.Basic.AspNetCore.Test
 {
@@ -212,6 +213,289 @@ namespace softaware.Authentication.Basic.AspNetCore.Test
 
             var body = await response.Content.ReadAsStringAsync();
             Assert.Equal(expectedNameClaimValue, body);
+        }
+
+        // Regression tests for leads from a security audit (claims from unsigned parameters in Allow mode,
+        // and an ambiguous string-to-sign in SAS token version 1).
+
+        /// <summary>
+        /// In Allow mode only the parameters listed in 'sp' are signed, but claims are read from the whole query string.
+        /// Appending an unsigned claim parameter must not produce an identity chosen by the URL holder.
+        /// </summary>
+        [Fact]
+        public async Task Request_AllowMode_UnsignedClaimParameter_NotAccepted()
+        {
+            using var webAppFactory = new TestWebApplicationFactory(
+                new MemoryKeyProvider("key"),
+                new Dictionary<string, string> { [ClaimTypes.NameIdentifier] = "name" });
+            var urlGenerator = webAppFactory.Services.GetRequiredService<SasTokenUrlGenerator>();
+            using var httpClient = webAppFactory.CreateDefaultClient();
+
+            var relativeUrl = "api/test/name" +
+                await urlGenerator.GenerateSasTokenQueryStringAsync(
+                    "/api/test/name",
+                    DateTime.UtcNow,
+                    DateTime.UtcNow.AddMinutes(5),
+                    QueryParameterHandlingType.AllowAdditionalQueryParameters) +
+                "&name=admin";
+
+            var response = await httpClient.GetAsync(relativeUrl);
+            var body = await response.Content.ReadAsStringAsync();
+
+            Assert.NotEqual("admin", body);
+        }
+
+        /// <summary>
+        /// Same as above, but the URL signs another parameter, so 'sp' is not empty.
+        /// </summary>
+        [Fact]
+        public async Task Request_AllowMode_UnsignedClaimParameterNextToSignedParameter_NotAccepted()
+        {
+            using var webAppFactory = new TestWebApplicationFactory(
+                new MemoryKeyProvider("key"),
+                new Dictionary<string, string> { [ClaimTypes.NameIdentifier] = "name" });
+            var urlGenerator = webAppFactory.Services.GetRequiredService<SasTokenUrlGenerator>();
+            using var httpClient = webAppFactory.CreateDefaultClient();
+
+            var relativeUrl = "api/test/name" +
+                await urlGenerator.GenerateSasTokenQueryStringAsync(
+                    "/api/test/name",
+                    new Dictionary<string, StringValues> { ["other"] = "1" },
+                    DateTime.UtcNow,
+                    DateTime.UtcNow.AddMinutes(5),
+                    QueryParameterHandlingType.AllowAdditionalQueryParameters,
+                    appendQueryParameters: true) +
+                "&name=admin";
+
+            var response = await httpClient.GetAsync(relativeUrl);
+            var body = await response.Content.ReadAsStringAsync();
+
+            Assert.NotEqual("admin", body);
+        }
+
+        /// <summary>
+        /// Keys and values are joined with '/' and '=' without escaping. If a signed value contains "/name=admin/...",
+        /// the URL holder can split it into separate parameters and override the claim parameter.
+        /// </summary>
+        [Fact]
+        public async Task Request_CanonicalizationCollision_ClaimNotForged()
+        {
+            using var webAppFactory = new TestWebApplicationFactory(
+                new MemoryKeyProvider("key"),
+                new Dictionary<string, string> { [ClaimTypes.NameIdentifier] = "name" });
+            var urlGenerator = webAppFactory.Services.GetRequiredService<SasTokenUrlGenerator>();
+            using var httpClient = webAppFactory.CreateDefaultClient();
+
+            var signedQueryString = await urlGenerator.GenerateSasTokenQueryStringAsync(
+                "/api/test/name",
+                new Dictionary<string, StringValues>
+                {
+                    ["file"] = "x/name=admin/file2=y",
+                    ["name"] = "alice",
+                },
+                DateTime.UtcNow,
+                DateTime.UtcNow.AddMinutes(5),
+                QueryParameterHandlingType.DenyAdditionalQueryParameters,
+                appendQueryParameters: false);
+
+            // Signed string on the issuer side: ".../file=x/name=admin/file2=y/name=alice/n"
+            var relativeUrl = "api/test/name" + signedQueryString +
+                "&file=x&name=admin&file2=" + Uri.EscapeDataString("y/name=alice");
+
+            var response = await httpClient.GetAsync(relativeUrl);
+            var body = await response.Content.ReadAsStringAsync();
+
+            Assert.NotEqual("admin", body);
+        }
+
+        /// <summary>
+        /// The endpoint is not terminated in the string-to-sign, so a token for "/api/test?a=1&amp;b=2"
+        /// must not also be valid for the path "/api/test/a=1" with only "?b=2".
+        /// </summary>
+        [Fact]
+        public async Task Validator_PathParameterShift_Rejected()
+        {
+            var validator = this.webAppFactory.Services.GetRequiredService<SasTokenSignatureValidator>();
+
+            var signedQueryString = await this.urlGenerator.GenerateSasTokenQueryStringAsync(
+                "/api/test",
+                new Dictionary<string, StringValues>
+                {
+                    ["a"] = "1",
+                    ["b"] = "2",
+                },
+                DateTime.UtcNow,
+                DateTime.UtcNow.AddMinutes(5),
+                QueryParameterHandlingType.DenyAdditionalQueryParameters,
+                appendQueryParameters: false);
+
+            var isValid = await validator.ValidateAsync(
+                "/api/test/a=1",
+                QueryHelpers.ParseQuery(signedQueryString + "&b=2"),
+                CancellationToken.None);
+
+            Assert.False(isValid);
+        }
+
+        [Fact]
+        public async Task UrlGenerator_IssuesVersion2Tokens()
+        {
+            var queryString = await this.urlGenerator.GenerateSasTokenQueryStringAsync(
+                "/api/test",
+                DateTime.UtcNow,
+                DateTime.UtcNow.AddMinutes(5));
+
+            Assert.StartsWith("?sv=2&", queryString);
+        }
+
+        /// <summary>
+        /// Tokens issued by earlier library versions (sv=1) must keep working until they expire.
+        /// </summary>
+        [Theory]
+        [InlineData(QueryParameterHandlingType.DenyAdditionalQueryParameters, "")]
+        [InlineData(QueryParameterHandlingType.AllowAdditionalQueryParameters, "&extra=1")]
+        public async Task Request_Version1Token_StillAuthorized(QueryParameterHandlingType queryParameterHandlingType, string appendix)
+        {
+            var relativeUrl = "api/test/name" + await this.GenerateVersion1QueryStringAsync(
+                "/api/test/name",
+                new Dictionary<string, StringValues> { ["name"] = "alice" },
+                queryParameterHandlingType) + appendix;
+
+            await this.TestRequestAsync(relativeUrl, HttpStatusCode.NoContent);
+        }
+
+        /// <summary>
+        /// With a version 1 token in Allow mode, an appended unsigned claim parameter must still not be used as claim.
+        /// </summary>
+        [Fact]
+        public async Task Request_Version1Token_AllowMode_UnsignedClaimParameter_NotAccepted()
+        {
+            using var webAppFactory = new TestWebApplicationFactory(
+                new MemoryKeyProvider("key"),
+                new Dictionary<string, string> { [ClaimTypes.NameIdentifier] = "name" });
+            using var httpClient = webAppFactory.CreateDefaultClient();
+
+            var relativeUrl = "api/test/name" + await this.GenerateVersion1QueryStringAsync(
+                "/api/test/name",
+                new Dictionary<string, StringValues>(),
+                QueryParameterHandlingType.AllowAdditionalQueryParameters) + "&name=admin";
+
+            var response = await httpClient.GetAsync(relativeUrl);
+
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            Assert.Equal(string.Empty, await response.Content.ReadAsStringAsync());
+        }
+
+        /// <summary>
+        /// Signed claim parameters still produce claims in Allow mode, also when unsigned parameters are appended.
+        /// </summary>
+        [Fact]
+        public async Task Request_AllowMode_SignedClaimParameter_Accepted()
+        {
+            using var webAppFactory = new TestWebApplicationFactory(
+                new MemoryKeyProvider("key"),
+                new Dictionary<string, string> { [ClaimTypes.NameIdentifier] = "name" });
+            var urlGenerator = webAppFactory.Services.GetRequiredService<SasTokenUrlGenerator>();
+            using var httpClient = webAppFactory.CreateDefaultClient();
+
+            var relativeUrl = "api/test/name" +
+                await urlGenerator.GenerateSasTokenQueryStringAsync(
+                    "/api/test/name",
+                    new Dictionary<string, StringValues> { ["name"] = "alice" },
+                    DateTime.UtcNow,
+                    DateTime.UtcNow.AddMinutes(5),
+                    QueryParameterHandlingType.AllowAdditionalQueryParameters) +
+                "&extra=1";
+
+            var response = await TestRequestAsync(httpClient, relativeUrl, HttpStatusCode.OK);
+            Assert.Equal("alice", await response.Content.ReadAsStringAsync());
+        }
+
+        /// <summary>
+        /// Values that contain the characters used by the signed format ('/', '=', ',', line feed) still validate.
+        /// </summary>
+        [Fact]
+        public async Task Request_ParameterValuesWithSpecialCharacters_Authorized()
+        {
+            var relativeUrl = "api/test" + await this.urlGenerator.GenerateSasTokenQueryStringAsync(
+                "/api/test",
+                new Dictionary<string, StringValues> { ["file"] = "a/b=c,d\ne", ["other"] = "ä &+%" },
+                DateTime.UtcNow,
+                DateTime.UtcNow.AddMinutes(5));
+
+            await this.TestRequestAsync(relativeUrl, HttpStatusCode.NoContent);
+        }
+
+        /// <summary>
+        /// Invalid signature values must fail authentication (401) instead of throwing (500).
+        /// </summary>
+        [Theory]
+        [InlineData("!!!notbase64!!!")]
+        [InlineData("AAAA")]
+        [InlineData("")]
+        public async Task Request_MalformedSignature_NotAuthorized(string signature)
+        {
+            var relativeUrl = "api/test" + await this.urlGenerator.GenerateSasTokenQueryStringAsync(
+                "/api/test",
+                DateTime.UtcNow,
+                DateTime.UtcNow.AddMinutes(5));
+
+            var queryDict = QueryHelpers.ParseQuery(new Uri("https://localhost/" + relativeUrl).Query);
+            queryDict["sig"] = signature;
+
+            await this.TestRequestAsync(QueryHelpers.AddQueryString("api/test", queryDict), HttpStatusCode.Unauthorized);
+        }
+
+        /// <summary>
+        /// The signature is compared as bytes in fixed time. A signature that differs only in its last byte must be rejected.
+        /// </summary>
+        [Fact]
+        public async Task Request_SignatureDiffersInLastByte_NotAuthorized()
+        {
+            var relativeUrl = "api/test" + await this.urlGenerator.GenerateSasTokenQueryStringAsync(
+                "/api/test",
+                DateTime.UtcNow,
+                DateTime.UtcNow.AddMinutes(5));
+
+            var queryDict = QueryHelpers.ParseQuery(new Uri("https://localhost/" + relativeUrl).Query);
+            var signature = Convert.FromBase64String(queryDict["sig"].ToString());
+            signature[^1] ^= 0x01;
+            queryDict["sig"] = Convert.ToBase64String(signature);
+
+            await this.TestRequestAsync(QueryHelpers.AddQueryString("api/test", queryDict), HttpStatusCode.Unauthorized);
+        }
+
+        /// <summary>
+        /// Builds a query string the way library version 1.x did (sv=1).
+        /// </summary>
+        private async Task<string> GenerateVersion1QueryStringAsync(
+            string endpoint,
+            Dictionary<string, StringValues> queryParameters,
+            QueryParameterHandlingType queryParameterHandlingType)
+        {
+            var signatureGenerator = this.webAppFactory.Services.GetRequiredService<SasTokenSignatureGenerator>();
+            var startTime = DateTime.UtcNow.AddMinutes(-1);
+            var endTime = DateTime.UtcNow.AddMinutes(5);
+            var signature = await signatureGenerator.GenerateAsync(
+                endpoint, startTime, endTime, queryParameterHandlingType, queryParameters, SasTokenVersion.Version1, CancellationToken.None);
+
+            var queryString =
+                $"?sv=1&st={startTime:s}&se={endTime:s}" +
+                $"&sq={QueryParameterHandlingTypeExtensions.GetQueryParameterValue(queryParameterHandlingType)}";
+
+            if (queryParameterHandlingType == QueryParameterHandlingType.AllowAdditionalQueryParameters)
+            {
+                queryString += $"&sp={string.Join(",", queryParameters.Keys)}";
+            }
+
+            queryString += $"&sig={signature}";
+
+            foreach (var parameter in queryParameters)
+            {
+                queryString += $"&{parameter.Key}={Uri.EscapeDataString(parameter.Value.ToString())}";
+            }
+
+            return queryString;
         }
 
         private Task<HttpResponseMessage> TestRequestAsync(

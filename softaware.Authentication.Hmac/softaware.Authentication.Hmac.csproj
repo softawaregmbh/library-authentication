@@ -10,7 +10,8 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>softaware, authentication, HMAC</PackageTags>
     <PackageProjectUrl>https://github.com/softawaregmbh/library-authentication</PackageProjectUrl>
-    <Version>2.2.0</Version>
+    <Version>2.3.0</Version>
+    <PackageReleaseNotes>Add HmacSignatureVersion and a shared builder for the delimited signature version 2</PackageReleaseNotes>
 	<Description>Core library for HMAC authentication</Description>
     <PackageIcon>package-icon.png</PackageIcon>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

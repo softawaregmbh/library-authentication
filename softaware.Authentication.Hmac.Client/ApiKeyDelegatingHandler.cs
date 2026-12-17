@@ -1,5 +1,5 @@
 ﻿using System;
-using System.Net;
+using System.Globalization;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -14,17 +14,33 @@ namespace softaware.Authentication.Hmac.Client
         private readonly string apiKey;
         private readonly HmacHashingMethod hmacHashingMethod;
         private readonly RequestBodyHashingMethod requestBodyHashingMethod;
+        private readonly HmacSignatureVersion signatureVersion;
 
         public ApiKeyDelegatingHandler(
             string appId,
             string apiKey,
             HmacHashingMethod hmacHashingMethod = HmacHashingMethod.HMACSHA256,
             RequestBodyHashingMethod requestBodyHashingMethod = RequestBodyHashingMethod.SHA256)
+            : this(appId, apiKey, hmacHashingMethod, requestBodyHashingMethod, HmacSignatureVersion.V1)
+        {
+        }
+
+        /// <param name="signatureVersion">
+        /// <see cref="HmacSignatureVersion.V2"/> signs a delimited representation of the request and is recommended,
+        /// but requires a server that supports it.
+        /// </param>
+        public ApiKeyDelegatingHandler(
+            string appId,
+            string apiKey,
+            HmacHashingMethod hmacHashingMethod,
+            RequestBodyHashingMethod requestBodyHashingMethod,
+            HmacSignatureVersion signatureVersion)
         {
             this.appId = appId ?? throw new ArgumentNullException(nameof(appId));
             this.apiKey = apiKey ?? throw new ArgumentNullException(nameof(apiKey));
             this.hmacHashingMethod = hmacHashingMethod;
             this.requestBodyHashingMethod = requestBodyHashingMethod;
+            this.signatureVersion = signatureVersion;
 
             this.EnsureValidApiKey();
         }
@@ -35,12 +51,28 @@ namespace softaware.Authentication.Hmac.Client
             string apiKey,
             HmacHashingMethod hmacHashingMethod = HmacHashingMethod.HMACSHA256,
             RequestBodyHashingMethod requestBodyHashingMethod = RequestBodyHashingMethod.SHA256)
+            : this(innerHandler, appId, apiKey, hmacHashingMethod, requestBodyHashingMethod, HmacSignatureVersion.V1)
+        {
+        }
+
+        /// <param name="signatureVersion">
+        /// <see cref="HmacSignatureVersion.V2"/> signs a delimited representation of the request and is recommended,
+        /// but requires a server that supports it.
+        /// </param>
+        public ApiKeyDelegatingHandler(
+            HttpMessageHandler innerHandler,
+            string appId,
+            string apiKey,
+            HmacHashingMethod hmacHashingMethod,
+            RequestBodyHashingMethod requestBodyHashingMethod,
+            HmacSignatureVersion signatureVersion)
             : base(innerHandler)
         {
             this.appId = appId ?? throw new ArgumentNullException(nameof(appId));
             this.apiKey = apiKey ?? throw new ArgumentNullException(nameof(apiKey));
             this.hmacHashingMethod = hmacHashingMethod;
             this.requestBodyHashingMethod = requestBodyHashingMethod;
+            this.signatureVersion = signatureVersion;
 
             this.EnsureValidApiKey();
         }
@@ -61,7 +93,7 @@ namespace softaware.Authentication.Hmac.Client
         {
             var requestContentBase64String = string.Empty;
 
-            var requestUri = WebUtility.UrlEncode(request.RequestUri.AbsoluteUri.ToLower());
+            var requestUri = HmacSignatureData.GetSignedRequestUri(request.RequestUri.AbsoluteUri, this.signatureVersion);
 
             var requestHttpMethod = request.Method.Method;
 
@@ -89,7 +121,16 @@ namespace softaware.Authentication.Hmac.Client
             }
 
             // Creating the raw signature string
-            var signatureRawData = $"{this.appId}{requestHttpMethod}{requestUri}{requestTimeStamp}{nonce}{requestContentBase64String}";
+            var signatureRawData = HmacSignatureData.Create(
+                this.signatureVersion,
+                this.hmacHashingMethod,
+                this.requestBodyHashingMethod,
+                this.appId,
+                requestHttpMethod,
+                requestUri,
+                requestTimeStamp.ToString(CultureInfo.InvariantCulture),
+                nonce,
+                requestContentBase64String);
 
             var apiKeyBytes = Convert.FromBase64String(this.apiKey);
             var signature = Encoding.UTF8.GetBytes(signatureRawData);
@@ -99,10 +140,16 @@ namespace softaware.Authentication.Hmac.Client
                 var signatureBytes = hmac.ComputeHash(signature);
                 var requestSignatureBase64String = Convert.ToBase64String(signatureBytes);
 
+                var headerValue = $"{this.hmacHashingMethod}:{this.requestBodyHashingMethod}:{this.appId}:{requestSignatureBase64String}:{nonce}:{requestTimeStamp}";
+                if (this.signatureVersion == HmacSignatureVersion.V2)
+                {
+                    headerValue = $"{HmacSignatureData.Version2HeaderPrefix}:{headerValue}";
+                }
+
                 // Setting the values in the Authorization header using custom scheme (Hmac)
                 request.Headers.Authorization = new AuthenticationHeaderValue(
                     HmacAuthenticationDefaults.AuthenticationScheme,
-                    $"{this.hmacHashingMethod}:{this.requestBodyHashingMethod}:{this.appId}:{requestSignatureBase64String}:{nonce}:{requestTimeStamp}");
+                    headerValue);
             }
 
             var response = await base.SendAsync(request, cancellationToken);
