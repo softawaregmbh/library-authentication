@@ -1,3 +1,4 @@
+using System.Web;
 using Microsoft.Extensions.Primitives;
 using softaware.Authentication.SasToken.Generators;
 using softaware.Authentication.SasToken.Models;
@@ -58,7 +59,12 @@ public class SasTokenSignatureValidator(SasTokenSignatureGenerator sasTokenSigna
         HashSet<string> knownParameterKeys = new();
         if (queryParameterValuesByKey.TryGetValue("sp", out var spQueryValue))
         {
-            knownParameterKeys = [.. spQueryValue.ToString().Split(',')];
+            var keys = spQueryValue.ToString().Split(',');
+
+            // Version 2 encodes every key before joining them, so keys may contain ','. Version 1 lists the keys as they are.
+            knownParameterKeys = sasTokenVersion == SasTokenVersion.Version2
+                ? [.. keys.Select(k => HttpUtility.UrlDecode(k) ?? k)]
+                : [.. keys];
         }
 
         if (!queryParameterValuesByKey.TryGetValue("sig", out var requestHash) ||
@@ -67,14 +73,14 @@ public class SasTokenSignatureValidator(SasTokenSignatureGenerator sasTokenSigna
             return SasTokenValidationResult.Invalid;
         }
 
-        var signedQueryParameters = GetAdditionalQueryParametersDependingOnType(queryParameterValuesByKey, queryParameterHandlingType, knownParameterKeys);
+        var parametersToSign = GetAdditionalQueryParametersDependingOnType(queryParameterValuesByKey, queryParameterHandlingType, knownParameterKeys);
 
         var generatedHash = await sasTokenSignatureGenerator.GenerateAsync(
             requestPath,
             startDate,
             endDate,
             queryParameterHandlingType,
-            signedQueryParameters,
+            parametersToSign,
             sasTokenVersion,
             cancellationToken);
 
@@ -82,6 +88,11 @@ public class SasTokenSignatureValidator(SasTokenSignatureGenerator sasTokenSigna
         {
             return SasTokenValidationResult.Invalid;
         }
+
+        // SAS metadata (e.g. "sv" listed in "sp") can be part of the signed data, but it is not a parameter of the request.
+        var signedQueryParameters = parametersToSign
+            .Where(p => !sasQueryParameters.Contains(p.Key))
+            .ToDictionary(p => p.Key, p => p.Value);
 
         return new SasTokenValidationResult(true, signedQueryParameters);
     }
@@ -115,7 +126,7 @@ public class SasTokenSignatureValidator(SasTokenSignatureGenerator sasTokenSigna
         ISet<string> knownParameterKeys
     ) =>
         queryParameterValuesByKey
-            .Where(s => knownParameterKeys.Contains(s.Key) && !sasQueryParameters.Contains(s.Key))
+            .Where(s => knownParameterKeys.Contains(s.Key))
             .ToDictionary(q => q.Key, q => q.Value);
 
     private static bool TryFromBase64String(string value, out byte[] bytes)

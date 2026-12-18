@@ -47,7 +47,8 @@ namespace softaware.Authentication.SasToken.Generators
             {
                 // The known query parameters are only needed if we allow additional query parameters to be appended so that we know
                 // which query parameters need to be considered when calculating the signature.
-                sasQueryString += $"sp={string.Join(",", queryParameters.Keys.Select(HttpUtility.UrlEncode))}&";
+                // Each key is encoded before joining and the list is encoded again, so keys may contain ',' (decoded per element by the validator for version 2).
+                sasQueryString += $"sp={HttpUtility.UrlEncode(string.Join(",", queryParameters.Keys.Select(HttpUtility.UrlEncode)))}&";
             }
 
             sasQueryString += $"sig={HttpUtility.UrlEncode(signature)}";

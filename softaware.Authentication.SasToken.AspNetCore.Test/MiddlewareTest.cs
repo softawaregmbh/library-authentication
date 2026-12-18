@@ -511,6 +511,45 @@ namespace softaware.Authentication.Basic.AspNetCore.Test
         }
 
         /// <summary>
+        /// In Allow mode, signed keys may contain ','; they are encoded separately in 'sp'.
+        /// </summary>
+        [Fact]
+        public async Task Request_AllowMode_KeyWithComma_Authorized()
+        {
+            var relativeUrl = "api/test" + await this.urlGenerator.GenerateSasTokenQueryStringAsync(
+                "/api/test",
+                new Dictionary<string, StringValues> { ["a,b"] = "1", ["c"] = "2" },
+                DateTime.UtcNow,
+                DateTime.UtcNow.AddMinutes(5),
+                QueryParameterHandlingType.AllowAdditionalQueryParameters);
+
+            await this.TestRequestAsync(relativeUrl + "&extra=1", HttpStatusCode.NoContent);
+        }
+
+        /// <summary>
+        /// Version 1 links in Allow mode could sign a SAS parameter (e.g. "sv" listed in "sp"). Their signature must still validate.
+        /// </summary>
+        [Fact]
+        public async Task Request_Version1Token_AllowMode_SignedSasParameter_Authorized()
+        {
+            var signatureGenerator = this.webAppFactory.Services.GetRequiredService<SasTokenSignatureGenerator>();
+            var startTime = DateTime.UtcNow.AddMinutes(-1);
+            var endTime = DateTime.UtcNow.AddMinutes(5);
+            var signature = await signatureGenerator.GenerateAsync(
+                "/api/test",
+                startTime,
+                endTime,
+                QueryParameterHandlingType.AllowAdditionalQueryParameters,
+                new Dictionary<string, StringValues> { ["sv"] = "1" },
+                SasTokenVersion.Version1,
+                CancellationToken.None);
+
+            var relativeUrl = $"api/test?sv=1&st={startTime:s}&se={endTime:s}&sq=a&sp=sv&sig={Uri.EscapeDataString(signature)}";
+
+            await this.TestRequestAsync(relativeUrl, HttpStatusCode.NoContent);
+        }
+
+        /// <summary>
         /// Builds a query string the way library version 1.x did (sv=1).
         /// </summary>
         private async Task<string> GenerateVersion1QueryStringAsync(

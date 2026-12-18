@@ -174,7 +174,11 @@ new HttpClient(new ApiKeyDelegatingHandler(
     HmacSignatureVersion.V2));
 ```
 
-The server accepts both versions, so clients can switch one at a time.
+The server accepts both versions, so clients can switch one at a time. Once all clients send version 2, set `AllowSignatureVersion1 = false` in the `HmacAuthenticationSchemeOptions` to reject version 1: its signed values have no delimiters, so a captured request whose URI ends in digits can be altered to carry a later timestamp and be accepted again after its replay entries expired.
+
+#### Replay protection
+
+The server remembers nonces and signatures of accepted requests for the configured time window (`MaxRequestAgeInSeconds`) and rejects them a second time. This state lives in the `IMemoryCache` of the process. With several instances behind a load balancer, each instance has its own cache, so a request accepted by one instance can be accepted once more by another one within the time window.
 
 ### Generate HMAC AppId and ApiKey
 

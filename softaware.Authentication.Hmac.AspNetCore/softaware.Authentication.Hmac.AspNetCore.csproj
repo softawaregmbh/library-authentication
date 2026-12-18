@@ -16,7 +16,7 @@
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <AllowedOutputExtensionsInPackageBuildOutputFolder>$(AllowedOutputExtensionsInPackageBuildOutputFolder);.pdb</AllowedOutputExtensionsInPackageBuildOutputFolder>
-    <PackageReleaseNotes>Security: block replays via field shifting, store nonces only after verification, return 401 for malformed headers, support signature version 2</PackageReleaseNotes>
+    <PackageReleaseNotes>Security: block replays via field shifting, store nonces only after verification, return 401 for malformed headers, support signature version 2 (V1 can be disabled)</PackageReleaseNotes>
   </PropertyGroup>
 
   <ItemGroup>

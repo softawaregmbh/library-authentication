@@ -245,11 +245,13 @@ namespace softaware.Authentication.Hmac.AspNetCore.Test
             string apiKey,
             HmacHashingMethod hmacHashingMethod,
             RequestBodyHashingMethod requestBodyHashingMethod,
-            bool removeHashingAlgorithmFromHeader)
+            bool removeHashingAlgorithmFromHeader,
+            Action<HmacAuthenticationSchemeOptions> configureOptions = null)
         {
             var factory = new TestWebApplicationFactory(o =>
             {
                 o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(hmacAuthenticatedApps);
+                configureOptions?.Invoke(o);
             });
 
             var handlers = new List<DelegatingHandler>
@@ -426,8 +428,9 @@ namespace softaware.Authentication.Hmac.AspNetCore.Test
         }
 
         /// <summary>
-        /// The nonce is written to the shared IMemoryCache before the signature is verified, so any caller that knows
-        /// an appId can insert arbitrarily large entries. Requests with an invalid signature must not leave cache entries.
+        /// The nonce was written to the shared IMemoryCache before the signature was verified, so any caller that knows
+        /// an appId could insert entries. Requests with a well-formed but wrong signature (short nonce, correct length)
+        /// pass parsing and the time window check, and must not leave cache entries.
         /// </summary>
         [Fact]
         public async Task Request_InvalidSignature_NonceNotStored()
@@ -447,7 +450,7 @@ namespace softaware.Authentication.Hmac.AspNetCore.Test
                 using var request = new HttpRequestMessage(HttpMethod.Get, "api/test");
                 request.Headers.Authorization = new AuthenticationHeaderValue(
                     HmacAuthenticationDefaults.AuthenticationScheme,
-                    $"HMACSHA256:SHA256:appId:AAAA:n{i}{new string('x', 1000)}:{timestamp}");
+                    $"HMACSHA256:SHA256:appId:{Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))}:n{i}:{timestamp}");
 
                 var response = await client.SendAsync(request);
                 Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
@@ -686,21 +689,30 @@ namespace softaware.Authentication.Hmac.AspNetCore.Test
         public async Task Request_SignatureVersion2_NonceExtendedWithBodyHash_Rejected()
         {
             var bodyHash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes("test-content")));
-            var shiftHandler = new FieldShiftReplayDelegatingHandler();
-            var factory = new TestWebApplicationFactory(o =>
+
+            static TestWebApplicationFactory CreateServer() => new(o =>
             {
                 o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(
                     new Dictionary<string, string> { { "appId", PrimaryKey } });
             });
-            var client = factory.CreateDefaultClient(
-                new ApiKeyDelegatingHandler("appId", PrimaryKey, HmacHashingMethod.HMACSHA256, RequestBodyHashingMethod.SHA256, HmacSignatureVersion.V2),
-                shiftHandler);
 
-            Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("api/test", new StringContent("test-content"))).StatusCode);
+            var client = CreateServer().CreateDefaultClient(
+                new ApiKeyDelegatingHandler("appId", PrimaryKey, HmacHashingMethod.HMACSHA256, RequestBodyHashingMethod.SHA256, HmacSignatureVersion.V2));
+
+            var response = await client.PostAsync("api/test", new StringContent("test-content"));
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
             // Fields: V2, HMAC method, body method, appId, signature, nonce, timestamp.
-            shiftHandler.TransformFields = fields => fields[5] += bodyHash;
-            Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsync("api/test", null)).StatusCode);
+            var fields = response.RequestMessage.Headers.Authorization.Parameter.Split(':');
+            fields[5] += bodyHash;
+
+            // A second server (own replay cache) receives the shifted request, so only the field separation
+            // of version 2 can be the reason for the rejection.
+            using var request = new HttpRequestMessage(HttpMethod.Post, "api/test");
+            request.Headers.Authorization = new AuthenticationHeaderValue(HmacAuthenticationDefaults.AuthenticationScheme, string.Join(":", fields));
+
+            var shiftedResponse = await CreateServer().CreateClient().SendAsync(request);
+            Assert.Equal(HttpStatusCode.Unauthorized, shiftedResponse.StatusCode);
         }
 
         /// <summary>
@@ -895,6 +907,111 @@ namespace softaware.Authentication.Hmac.AspNetCore.Test
                     return true;
                 }
             }
+        }
+
+        #endregion
+
+        #region Compatibility Tests
+
+        /// <summary>
+        /// Earlier versions accepted defined numeric enum values in a version 1 header (e.g. "2:2" for HMACSHA256/SHA256).
+        /// The hashing algorithms are not signed in version 1, so the header stays valid with numeric values.
+        /// </summary>
+        [Theory]
+        [InlineData("2", "2")]
+        [InlineData("HMACSHA256", "2")]
+        [InlineData("2", "SHA256")]
+        public async Task Request_Version1_NumericHashingMethods_Authorized(string hmacHashingMethod, string requestBodyHashingMethod)
+        {
+            var factory = new TestWebApplicationFactory(o =>
+            {
+                o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(
+                    new Dictionary<string, string> { { "appId", PrimaryKey } });
+            });
+            var client = factory.CreateDefaultClient(new ApiKeyDelegatingHandler("appId", PrimaryKey));
+
+            // Capture a signed header, change only the hashing method fields, and send it to a second server
+            // (own replay cache), so the nonce of the captured request is not known there.
+            var capture = await client.GetAsync("api/test");
+            Assert.Equal(HttpStatusCode.OK, capture.StatusCode);
+
+            var fields = capture.RequestMessage.Headers.Authorization.Parameter.Split(':');
+            fields[0] = hmacHashingMethod;
+            fields[1] = requestBodyHashingMethod;
+
+            var otherServer = new TestWebApplicationFactory(o =>
+            {
+                o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(
+                    new Dictionary<string, string> { { "appId", PrimaryKey } });
+            });
+            using var request = new HttpRequestMessage(HttpMethod.Get, "api/test");
+            request.Headers.Authorization = new AuthenticationHeaderValue(HmacAuthenticationDefaults.AuthenticationScheme, string.Join(":", fields));
+
+            var response = await otherServer.CreateClient().SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        /// <summary>
+        /// Version 2 only accepts the member names of the hashing algorithms.
+        /// </summary>
+        [Fact]
+        public async Task Request_Version2_NumericHashingMethods_Rejected()
+        {
+            static TestWebApplicationFactory CreateServer() => new(o =>
+            {
+                o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(
+                    new Dictionary<string, string> { { "appId", PrimaryKey } });
+            });
+
+            var client = CreateServer().CreateDefaultClient(
+                new ApiKeyDelegatingHandler("appId", PrimaryKey, HmacHashingMethod.HMACSHA256, RequestBodyHashingMethod.SHA256, HmacSignatureVersion.V2));
+            var capture = await client.GetAsync("api/test");
+            Assert.Equal(HttpStatusCode.OK, capture.StatusCode);
+
+            var fields = capture.RequestMessage.Headers.Authorization.Parameter.Split(':');
+            fields[1] = "2";
+            fields[2] = "2";
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, "api/test");
+            request.Headers.Authorization = new AuthenticationHeaderValue(HmacAuthenticationDefaults.AuthenticationScheme, string.Join(":", fields));
+
+            var response = await CreateServer().CreateClient().SendAsync(request);
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        [Theory]
+        [InlineData(HmacSignatureVersion.V1, HttpStatusCode.Unauthorized)]
+        [InlineData(HmacSignatureVersion.V2, HttpStatusCode.OK)]
+        public async Task Request_SignatureVersion1Disabled(HmacSignatureVersion signatureVersion, HttpStatusCode expectedStatusCode)
+        {
+            var factory = new TestWebApplicationFactory(o =>
+            {
+                o.AllowSignatureVersion1 = false;
+                o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(
+                    new Dictionary<string, string> { { "appId", PrimaryKey } });
+            });
+            var client = factory.CreateDefaultClient(
+                new ApiKeyDelegatingHandler("appId", PrimaryKey, HmacHashingMethod.HMACSHA256, RequestBodyHashingMethod.SHA256, signatureVersion));
+
+            Assert.Equal(expectedStatusCode, (await client.PostAsync("api/test", new StringContent("test-content"))).StatusCode);
+        }
+
+        /// <summary>
+        /// Headers in the 4-field format of the oldest clients are version 1 and are rejected when version 1 is disabled.
+        /// </summary>
+        [Fact]
+        public async Task Request_SignatureVersion1Disabled_LegacyHeaderWithoutHashingMethods_Rejected()
+        {
+            using var client = GetHttpClient(
+                new Dictionary<string, string> { { "appId", PrimaryKey } },
+                "appId",
+                PrimaryKey,
+                HmacHashingMethod.HMACSHA256,
+                RequestBodyHashingMethod.MD5,
+                removeHashingAlgorithmFromHeader: true,
+                configureOptions: o => o.AllowSignatureVersion1 = false);
+
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("api/test")).StatusCode);
         }
 
         #endregion

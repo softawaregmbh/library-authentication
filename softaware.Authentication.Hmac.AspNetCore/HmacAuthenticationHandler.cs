@@ -52,6 +52,11 @@ namespace softaware.Authentication.Hmac.AspNetCore
                 return AuthenticateResult.Fail("Authentication failed");
             }
 
+            if (values.SignatureVersion == HmacSignatureVersion.V1 && !this.Options.AllowSignatureVersion1)
+            {
+                return AuthenticateResult.Fail("Authentication failed");
+            }
+
             if (!await this.ValidateAsync(this.Request, values))
             {
                 return AuthenticateResult.Fail("Authentication failed");
@@ -100,7 +105,9 @@ namespace softaware.Authentication.Hmac.AspNetCore
                 return false;
             }
 
-            if (!this.IsWithinAllowedTimeWindow(values.RequestTimeStampSeconds))
+            // Reject expired and already accepted requests before the body is buffered and hashed.
+            // This check only reads the cache; the atomic registration happens after the signature was verified.
+            if (!this.IsWithinAllowedTimeWindow(values.RequestTimeStampSeconds) || IsKnownRequest(values))
             {
                 return false;
             }
@@ -152,6 +159,13 @@ namespace softaware.Authentication.Hmac.AspNetCore
 
             return diff <= this.Options.MaxRequestAgeInSeconds;
         }
+
+        /// <summary>
+        /// Returns <see langword="true"/> if nonce or signature were already accepted. Only reads the cache.
+        /// </summary>
+        private bool IsKnownRequest(HmacAuthenticationHeaderValues values)
+            => memoryCache.TryGetValue(NonceCacheKey(values.AppId, values.Nonce), out _) ||
+               memoryCache.TryGetValue(SignatureCacheKey(values.IncomingSignature), out _);
 
         /// <summary>
         /// Records nonce and signature of an authenticated request. Returns <see langword="false"/> if either was seen before
@@ -225,8 +239,8 @@ namespace softaware.Authentication.Hmac.AspNetCore
 
                 case 6:
                     signatureVersion = HmacSignatureVersion.V1;
-                    if (!TryParseEnumName(fields[0], out hmacHashingMethod) ||
-                        !TryParseEnumName(fields[1], out requestBodyHashingMethod))
+                    if (!TryParseDefinedEnum(fields[0], out hmacHashingMethod) ||
+                        !TryParseDefinedEnum(fields[1], out requestBodyHashingMethod))
                     {
                         return false;
                     }
@@ -276,6 +290,14 @@ namespace softaware.Authentication.Hmac.AspNetCore
 
             return true;
         }
+
+        /// <summary>
+        /// Parses like earlier versions of this library did for signature version 1 (names or numeric values),
+        /// but rejects values that are not defined.
+        /// </summary>
+        private static bool TryParseDefinedEnum<TEnum>(string value, out TEnum result)
+            where TEnum : struct, Enum
+            => Enum.TryParse(value, out result) && Enum.IsDefined(result);
 
         /// <summary>
         /// Accepts only the exact enum member names (no numeric values, no different casing).
