@@ -1,6 +1,7 @@
 ﻿using System;
+using System.Globalization;
 using System.IO;
-using System.Net;
+using System.Linq;
 using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -21,15 +22,15 @@ namespace softaware.Authentication.Hmac.AspNetCore
         IOptionsMonitor<HmacAuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder, IMemoryCache memoryCache)
         : AuthenticationHandler<HmacAuthenticationSchemeOptions>(options, logger, encoder)
     {
-        private class ValidationResult
-        {
-            public bool Valid { get; set; }
+        /// <summary>
+        /// Upper bound for the client-chosen nonce. The shipped client sends 32 characters.
+        /// </summary>
+        private const int MaxNonceLength = 256;
 
-            /// <summary>
-            /// Only valid if <see cref="Valid"/> is true.
-            /// </summary>
-            public string Username { get; set; }
-        }
+        /// <summary>
+        /// Makes the replay check and the registration of nonce and signature one atomic step.
+        /// </summary>
+        private static readonly object ReplayLock = new();
 
         protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
         {
@@ -38,58 +39,51 @@ namespace softaware.Authentication.Hmac.AspNetCore
                 throw new ArgumentException($"{nameof(this.Options.AuthorizationProvider)} in the options is absolutely necessary.");
             }
 
-            if (!this.Request.Headers.TryGetValue("Authorization", out _))
+            if (!this.Request.Headers.TryGetValue("Authorization", out var header))
             {
                 return AuthenticateResult.Fail("Missing 'Authorization' header.");
             }
 
-            var validationResult = await this.ValidateAsync(this.Request);
-
-            if (validationResult.Valid)
+            // Malformed headers must result in a failed authentication, not in an exception (HTTP 500).
+            if (!AuthenticationHeaderValue.TryParse(header.ToString(), out var authenticationHeader) ||
+                !this.Options.AuthenticationScheme.Equals(authenticationHeader.Scheme, StringComparison.OrdinalIgnoreCase) ||
+                !TryGetAuthenticationValues(authenticationHeader.Parameter, out var values))
             {
-                var claimsToSet = new Claim[] { new(ClaimTypes.NameIdentifier, validationResult.Username) };
-
-                var principal = new ClaimsPrincipal(new ClaimsIdentity(claimsToSet, HmacAuthenticationDefaults.AuthenticationType, ClaimTypes.NameIdentifier, ClaimTypes.Role));
-                var ticket = new AuthenticationTicket(principal, new AuthenticationProperties(), this.Options.AuthenticationScheme);
-                return AuthenticateResult.Success(ticket);
+                return AuthenticateResult.Fail("Authentication failed");
             }
 
-            return AuthenticateResult.Fail("Authentication failed");
+            if (values.SignatureVersion == HmacSignatureVersion.V1 && !this.Options.AllowSignatureVersion1)
+            {
+                return AuthenticateResult.Fail("Authentication failed");
+            }
+
+            if (!await this.ValidateAsync(this.Request, values))
+            {
+                return AuthenticateResult.Fail("Authentication failed");
+            }
+
+            var claimsToSet = new Claim[] { new(ClaimTypes.NameIdentifier, values.AppId) };
+
+            var principal = new ClaimsPrincipal(new ClaimsIdentity(claimsToSet, HmacAuthenticationDefaults.AuthenticationType, ClaimTypes.NameIdentifier, ClaimTypes.Role));
+            var ticket = new AuthenticationTicket(principal, new AuthenticationProperties(), this.Options.AuthenticationScheme);
+            return AuthenticateResult.Success(ticket);
         }
 
-        private async Task<ValidationResult> ValidateAsync(HttpRequest request)
+        private async Task<bool> ValidateAsync(HttpRequest request, HmacAuthenticationHeaderValues values)
         {
-            var result = new ValidationResult();
+            // Enable buffering so the body stream becomes seekable and can be read by subsequent handlers.
+            // For small bodies the data is kept in memory; large bodies spill to a temporary file.
+            request.EnableBuffering();
 
-            if (this.Request.Headers.TryGetValue("Authorization", out var header))
+            try
             {
-                var authenticationHeader = AuthenticationHeaderValue.Parse(header);
-                if (this.Options.AuthenticationScheme.Equals(authenticationHeader.Scheme, StringComparison.OrdinalIgnoreCase))
-                {
-                    var rawAuthenticationHeader = authenticationHeader.Parameter;
-                    var (isValidHeader, values) = GetAuthenticationValues(rawAuthenticationHeader);
-
-                    if (isValidHeader)
-                    {
-                        // Enable buffering so the body stream becomes seekable and can be read by subsequent handlers.
-                        // For small bodies the data is kept in memory; large bodies spill to a temporary file.
-                        request.EnableBuffering();
-
-                        try
-                        {
-                            result.Valid = await this.IsValidRequestAsync(request, values);
-                            result.Username = values.AppId;
-                        }
-                        finally
-                        {
-                            // We need to reset the stream so that subsequent handlers have a fresh stream which they can consume.
-                            request.Body.Seek(0, SeekOrigin.Begin);
-                        }
-                    }
-                }
+                return await this.IsValidRequestAsync(request, values);
             }
-
-            return result;
+            finally
+            {
+                // We need to reset the stream so that subsequent handlers have a fresh stream which they can consume.
+                request.Body.Seek(0, SeekOrigin.Begin);
+            }
         }
 
         private async Task<bool> IsValidRequestAsync(HttpRequest req, HmacAuthenticationHeaderValues values)
@@ -101,7 +95,7 @@ namespace softaware.Authentication.Hmac.AspNetCore
                         req.PathBase.ToUriComponent(),
                         req.Path.ToUriComponent(),
                         req.QueryString.ToUriComponent());
-            var requestUri = WebUtility.UrlEncode(absoluteUri.ToLower());
+            var requestUri = HmacSignatureData.GetSignedRequestUri(absoluteUri, values.SignatureVersion);
             var requestHttpMethod = req.Method;
 
             var authorizationProviderResult = await this.Options.AuthorizationProvider.TryGetApiKeyAsync(values.AppId);
@@ -111,12 +105,26 @@ namespace softaware.Authentication.Hmac.AspNetCore
                 return false;
             }
 
-            if (this.IsReplayRequest(values.Nonce, values.RequestTimeStamp))
+            // Reject expired and already accepted requests before the body is buffered and hashed.
+            // This check only reads the cache; the atomic registration happens after the signature was verified.
+            if (!this.IsWithinAllowedTimeWindow(values.RequestTimeStampSeconds) || IsKnownRequest(values))
             {
                 return false;
             }
 
             var requestContentBase64String = await ComputeRequestBodyBase64HashAsync(req.Body, values.RequestBodyHashingMethod, req.HttpContext.RequestAborted);
+
+            var data = HmacSignatureData.Create(
+                values.SignatureVersion,
+                values.HmacHashingMethod,
+                values.RequestBodyHashingMethod,
+                values.AppId,
+                requestHttpMethod,
+                requestUri,
+                values.RequestTimeStamp,
+                values.Nonce,
+                requestContentBase64String);
+            var dataBytes = Encoding.UTF8.GetBytes(data);
 
             foreach (var apiKey in authorizationProviderResult.ApiKeys)
             {
@@ -130,96 +138,210 @@ namespace softaware.Authentication.Hmac.AspNetCore
                     // Skip invalid Base64 API keys and continue with the next key.
                     continue;
                 }
+
                 using var hmac = values.HmacHashingMethod.CreateHmac(apiKeyBytes);
-                var computedSignature = ComputeSignature(
-                    values.AppId,
-                    requestHttpMethod,
-                    requestUri,
-                    values.RequestTimeStamp,
-                    values.Nonce,
-                    requestContentBase64String,
-                    hmac);
+                var computedSignature = hmac.ComputeHash(dataBytes);
 
                 if (CryptographicOperations.FixedTimeEquals(values.IncomingSignature, computedSignature))
                 {
-                    return true;
+                    // Only authenticated requests are recorded, so unauthenticated callers cannot fill the cache.
+                    return this.TryRegisterRequest(values);
                 }
             }
 
             return false;
         }
 
-        private static byte[] ComputeSignature(
-            string appId,
-            string requestHttpMethod,
-            string requestUri,
-            string requestTimeStamp,
-            string nonce,
-            string requestContentBase64String,
-            HMAC hmac)
+        private bool IsWithinAllowedTimeWindow(long requestTimeStampSeconds)
         {
-            var data = $"{appId}{requestHttpMethod}{requestUri}{requestTimeStamp}{nonce}{requestContentBase64String}";
-            var signature = Encoding.UTF8.GetBytes(data);
-            var signatureBytes = hmac.ComputeHash(signature);
+            var serverTotalSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var diff = Math.Abs(serverTotalSeconds - requestTimeStampSeconds);
 
-            return signatureBytes;
+            return diff <= this.Options.MaxRequestAgeInSeconds;
         }
 
-        private static (bool IsValidHeader, HmacAuthenticationHeaderValues Values) GetAuthenticationValues(string rawAuthenticationHeader)
+        /// <summary>
+        /// Returns <see langword="true"/> if nonce or signature were already accepted. Only reads the cache.
+        /// </summary>
+        private bool IsKnownRequest(HmacAuthenticationHeaderValues values)
+            => memoryCache.TryGetValue(NonceCacheKey(values.AppId, values.Nonce), out _) ||
+               memoryCache.TryGetValue(SignatureCacheKey(values.IncomingSignature), out _);
+
+        /// <summary>
+        /// Records nonce and signature of an authenticated request. Returns <see langword="false"/> if either was seen before
+        /// or if the request is no longer within the allowed time window.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The signature is recorded in addition to the nonce: a request whose signed bytes were already accepted is a replay,
+        /// even if its header fields were split differently. The signature key does not contain the AppId, because with
+        /// signature version 1 bytes can also be shifted between AppId and HTTP method.
+        /// </para>
+        /// <para>
+        /// The time window is checked again inside the lock, because reading the body can take arbitrarily long: a delayed copy
+        /// must not register after the entries of the first copy expired. Entries are kept until the last second in which the
+        /// timestamp is accepted has ended, so they cannot expire while a replay would still pass the time window check.
+        /// </para>
+        /// </remarks>
+        private bool TryRegisterRequest(HmacAuthenticationHeaderValues values)
         {
-            var authenticationHeaderArray = rawAuthenticationHeader.Split(':');
+            var nonceKey = NonceCacheKey(values.AppId, values.Nonce);
+            var signatureKey = SignatureCacheKey(values.IncomingSignature);
 
-            var isValidHeader = authenticationHeaderArray.Length == 4 || authenticationHeaderArray.Length == 6;
-            var hasHashingAlgorithmProperties = authenticationHeaderArray.Length == 6;
+            // The timestamp is accepted while |now - timestamp| <= MaxRequestAgeInSeconds (whole seconds),
+            // i.e. until the end of second (timestamp + MaxRequestAgeInSeconds). One extra second covers rounding.
+            var expiration = DateTimeOffset.FromUnixTimeSeconds(values.RequestTimeStampSeconds)
+                .AddSeconds(this.Options.MaxRequestAgeInSeconds + 2);
 
-            if (!isValidHeader)
+            lock (ReplayLock)
             {
-                return (IsValidHeader: false, null);
+                if (!this.IsWithinAllowedTimeWindow(values.RequestTimeStampSeconds))
+                {
+                    return false;
+                }
+
+                if (memoryCache.TryGetValue(nonceKey, out _) || memoryCache.TryGetValue(signatureKey, out _))
+                {
+                    return false;
+                }
+
+                memoryCache.Set(nonceKey, values.RequestTimeStamp, expiration);
+                memoryCache.Set(signatureKey, values.RequestTimeStamp, expiration);
+                return true;
+            }
+        }
+
+        private static bool TryGetAuthenticationValues(string rawAuthenticationHeader, out HmacAuthenticationHeaderValues values)
+        {
+            values = null;
+
+            if (string.IsNullOrEmpty(rawAuthenticationHeader))
+            {
+                return false;
             }
 
-            var hmacHashingMethod = hasHashingAlgorithmProperties
-                ? Enum.TryParse<HmacHashingMethod>(authenticationHeaderArray[0], out var hhm) ? hhm : throw new NotSupportedException($"Hmac hashing method {authenticationHeaderArray[0]} is not supported.")
-                : HmacHashingMethod.HMACSHA256; // Default value in previous library versions before changing header to include hashing algorithm.
+            var fields = rawAuthenticationHeader.Split(':');
 
-            var requestBodyHashingMethod = hasHashingAlgorithmProperties
-                ? Enum.TryParse<RequestBodyHashingMethod>(authenticationHeaderArray[1], out var rhm) ? rhm : throw new NotSupportedException($"Request body hashing method {authenticationHeaderArray[1]} is not supported.")
-                : RequestBodyHashingMethod.MD5; // Default value in previous library versions before changing header to include hashing algorithm.
+            HmacSignatureVersion signatureVersion;
+            HmacHashingMethod hmacHashingMethod;
+            RequestBodyHashingMethod requestBodyHashingMethod;
+            int offset;
 
-            var appId = hasHashingAlgorithmProperties ? authenticationHeaderArray[2] : authenticationHeaderArray[0];
-            var incomingBase64Signature = hasHashingAlgorithmProperties ? authenticationHeaderArray[3] : authenticationHeaderArray[1];
-            var nonce = hasHashingAlgorithmProperties ? authenticationHeaderArray[4] : authenticationHeaderArray[2];
-            var requestTimeStamp = hasHashingAlgorithmProperties ? authenticationHeaderArray[5] : authenticationHeaderArray[3];
+            switch (fields.Length)
+            {
+                case 4:
+                    // Default values in previous library versions before changing header to include hashing algorithm.
+                    signatureVersion = HmacSignatureVersion.V1;
+                    hmacHashingMethod = HmacHashingMethod.HMACSHA256;
+                    requestBodyHashingMethod = RequestBodyHashingMethod.MD5;
+                    offset = 0;
+                    break;
 
-            var values = new HmacAuthenticationHeaderValues(
+                case 6:
+                    signatureVersion = HmacSignatureVersion.V1;
+                    if (!TryParseDefinedEnum(fields[0], out hmacHashingMethod) ||
+                        !TryParseDefinedEnum(fields[1], out requestBodyHashingMethod))
+                    {
+                        return false;
+                    }
+
+                    offset = 2;
+                    break;
+
+                case 7:
+                    signatureVersion = HmacSignatureVersion.V2;
+                    if (fields[0] != HmacSignatureData.Version2HeaderPrefix ||
+                        !TryParseEnumName(fields[1], out hmacHashingMethod) ||
+                        !TryParseEnumName(fields[2], out requestBodyHashingMethod))
+                    {
+                        return false;
+                    }
+
+                    offset = 3;
+                    break;
+
+                default:
+                    return false;
+            }
+
+            var appId = fields[offset];
+            var incomingBase64Signature = fields[offset + 1];
+            var nonce = fields[offset + 2];
+            var requestTimeStamp = fields[offset + 3];
+
+            if (appId.Length == 0 ||
+                nonce.Length == 0 ||
+                nonce.Length > MaxNonceLength ||
+                !TryParseCanonicalUnixTimeStamp(requestTimeStamp, out var requestTimeStampSeconds) ||
+                !TryFromBase64String(incomingBase64Signature, out var incomingSignature))
+            {
+                return false;
+            }
+
+            values = new HmacAuthenticationHeaderValues(
+                signatureVersion,
                 hmacHashingMethod,
                 requestBodyHashingMethod,
                 appId,
-                Convert.FromBase64String(incomingBase64Signature),
+                incomingSignature,
                 nonce,
-                requestTimeStamp);
+                requestTimeStamp,
+                requestTimeStampSeconds);
 
-            return (IsValidHeader: true, values);
+            return true;
         }
 
-        private bool IsReplayRequest(string nonce, string requestTimeStamp)
+        /// <summary>
+        /// Parses like earlier versions of this library did for signature version 1 (names or numeric values),
+        /// but rejects values that are not defined.
+        /// </summary>
+        private static bool TryParseDefinedEnum<TEnum>(string value, out TEnum result)
+            where TEnum : struct, Enum
+            => Enum.TryParse(value, out result) && Enum.IsDefined(result);
+
+        /// <summary>
+        /// Accepts only the exact enum member names (no numeric values, no different casing).
+        /// </summary>
+        private static bool TryParseEnumName<TEnum>(string value, out TEnum result)
+            where TEnum : struct, Enum
         {
-            var nonceInMemory = memoryCache.Get(MemoryCacheKey(nonce));
-            if (nonceInMemory != null)
+            if (Enum.GetNames<TEnum>().Contains(value, StringComparer.Ordinal))
             {
+                result = Enum.Parse<TEnum>(value);
                 return true;
             }
 
-            var serverTotalSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            var requestTotalSeconds = Convert.ToInt64(requestTimeStamp);
-            var diff = Math.Abs(serverTotalSeconds - requestTotalSeconds);
-
-            if (diff > this.Options.MaxRequestAgeInSeconds)
-            {
-                return true;
-            }
-
-            memoryCache.Set(MemoryCacheKey(nonce), requestTimeStamp, DateTimeOffset.UtcNow.AddSeconds(this.Options.MaxRequestAgeInSeconds));
+            result = default;
             return false;
+        }
+
+        /// <summary>
+        /// Accepts only plain decimal digits without leading zeros, so every timestamp has exactly one representation.
+        /// </summary>
+        private static bool TryParseCanonicalUnixTimeStamp(string value, out long seconds)
+        {
+            seconds = 0;
+
+            if (value.Length == 0 || (value.Length > 1 && value[0] == '0') || !value.All(c => c >= '0' && c <= '9'))
+            {
+                return false;
+            }
+
+            return long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out seconds);
+        }
+
+        private static bool TryFromBase64String(string value, out byte[] bytes)
+        {
+            try
+            {
+                bytes = Convert.FromBase64String(value);
+                return true;
+            }
+            catch (FormatException)
+            {
+                bytes = null;
+                return false;
+            }
         }
 
         private string GetRequestScheme(HttpRequest req)
@@ -243,13 +365,17 @@ namespace softaware.Authentication.Hmac.AspNetCore
         }
 
         private class HmacAuthenticationHeaderValues(
+            HmacSignatureVersion signatureVersion,
             HmacHashingMethod hmacHashingMethod,
             RequestBodyHashingMethod requestBodyHashingMethod,
             string appId,
             byte[] incomingSignature,
             string nonce,
-            string requestTimeStamp)
+            string requestTimeStamp,
+            long requestTimeStampSeconds)
         {
+            public HmacSignatureVersion SignatureVersion { get; } = signatureVersion;
+
             public HmacHashingMethod HmacHashingMethod { get; } = hmacHashingMethod;
 
             public RequestBodyHashingMethod RequestBodyHashingMethod { get; } = requestBodyHashingMethod;
@@ -261,8 +387,12 @@ namespace softaware.Authentication.Hmac.AspNetCore
             public string Nonce { get; } = nonce;
 
             public string RequestTimeStamp { get; } = requestTimeStamp;
+
+            public long RequestTimeStampSeconds { get; } = requestTimeStampSeconds;
         }
 
-        private static string MemoryCacheKey(string nonce) => $"HmacAuthHandler_Nonce_{nonce}";
+        private static string NonceCacheKey(string appId, string nonce) => $"HmacAuthHandler_Nonce_{appId}:{nonce}";
+
+        private static string SignatureCacheKey(byte[] signature) => $"HmacAuthHandler_Signature_{Convert.ToBase64String(signature)}";
     }
 }

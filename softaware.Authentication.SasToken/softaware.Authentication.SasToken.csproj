@@ -12,7 +12,8 @@
 	<RepositoryType>git</RepositoryType>
 	<PackageTags>softaware, authentication, SAS</PackageTags>
 	<PackageProjectUrl>https://github.com/softawaregmbh/library-authentication</PackageProjectUrl>
-	<Version>1.1.0</Version>
+	<Version>2.0.0</Version>
+	<PackageReleaseNotes>Breaking: issues unambiguous version 2 tokens (sv=2) that older validators reject; still accepts sv=1; fixed-time signature comparison</PackageReleaseNotes>
 	<Description>Core library for SAS token authentication</Description>
 	<PackageIcon>package-icon.png</PackageIcon>
 	<PackageLicenseExpression>MIT</PackageLicenseExpression>

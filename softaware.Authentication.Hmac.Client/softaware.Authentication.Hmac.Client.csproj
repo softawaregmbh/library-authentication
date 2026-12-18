@@ -7,7 +7,8 @@
     <Company>softaware gmbh</Company>
     <Authors>softaware gmbh</Authors>
     <Description>A client library for HMAC authentication.</Description>
-    <Version>2.1.0</Version>
+    <Version>2.2.0</Version>
+    <PackageReleaseNotes>Add opt-in HMAC signature version 2 (delimited signed data)</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/softawaregmbh/library-authentication</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>softaware, authentication, HMAC</PackageTags>

@@ -35,10 +35,10 @@ namespace softaware.Authentication.SasToken.Generators
             bool appendQueryParameters = true,
             CancellationToken cancellationToken = default)
         {
-            var signature = await sasTokenSignatureGenerator.GenerateAsync(endpoint, startTime, endTime, queryParameterHandlingType, queryParameters, cancellationToken);
+            var signature = await sasTokenSignatureGenerator.GenerateAsync(endpoint, startTime, endTime, queryParameterHandlingType, queryParameters, SasTokenVersion.Version2, cancellationToken);
 
             var sasQueryString =
-                $"?sv={SasTokenVersion.Version1}&" +
+                $"?sv={SasTokenVersion.Version2}&" +
                 $"st={startTime.ToString("s", CultureInfo.InvariantCulture)}&" +
                 $"se={endTime.ToString("s", CultureInfo.InvariantCulture)}&" +
                 $"sq={QueryParameterHandlingTypeExtensions.GetQueryParameterValue(queryParameterHandlingType)}&";
@@ -47,14 +47,18 @@ namespace softaware.Authentication.SasToken.Generators
             {
                 // The known query parameters are only needed if we allow additional query parameters to be appended so that we know
                 // which query parameters need to be considered when calculating the signature.
-                sasQueryString += $"sp={string.Join(",", queryParameters.Keys)}&";
+                // Each key is encoded before joining and the list is encoded again, so keys may contain ',' (decoded per element by the validator for version 2).
+                sasQueryString += $"sp={HttpUtility.UrlEncode(string.Join(",", queryParameters.Keys.Select(HttpUtility.UrlEncode)))}&";
             }
 
-            sasQueryString += $"sig={signature}";
+            sasQueryString += $"sig={HttpUtility.UrlEncode(signature)}";
 
             if (appendQueryParameters && queryParameters.Any())
             {
-                var queryParametersString = string.Join("&", queryParameters.Select(q => $"{q.Key}={HttpUtility.UrlEncode(q.Value)}"));
+                // Every value is written as its own occurrence of the key, so multi-value parameters keep the values that were signed.
+                var queryParametersString = string.Join("&", queryParameters.SelectMany(q =>
+                    (q.Value.Count == 0 ? new StringValues(string.Empty) : q.Value)
+                        .Select(v => $"{HttpUtility.UrlEncode(q.Key)}={HttpUtility.UrlEncode(v ?? string.Empty)}")));
                 sasQueryString += $"&{queryParametersString}";
             }
 

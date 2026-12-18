@@ -124,6 +124,32 @@ namespace softaware.Authentication.Basic.AspNetCore.Test
             Assert.Equal(username, content[0].value.Value);
         }
 
+        /// <summary>
+        /// Malformed Authorization headers must fail authentication (401) instead of throwing (500).
+        /// </summary>
+        [Theory]
+        [InlineData("Basic")]
+        [InlineData("Basic ")]
+        [InlineData("Basic !!!notbase64!!!")]
+        [InlineData("Basic dXNlcm5hbWU6cGFzc3dvcmQ")]
+        [InlineData("Basic a b c")]
+        [InlineData("Basic dXNlcm5hbWU=")]
+        [InlineData("Basicx dXNlcm5hbWU6cGFzc3dvcmQ=")]
+        [InlineData("Basic,,,")]
+        [InlineData("Basic\tdXNlcm5hbWU6cGFzc3dvcmQ=\t%%%")]
+        public async Task Request_MalformedAuthorizationHeader_Unauthorized(string authorizationHeader)
+        {
+            using var factory = new TestWebApplicationFactory(
+                new MemoryBasicAuthenticationProvider(new Dictionary<string, string>() { { "username", "password" } }));
+            using var client = factory.CreateClient();
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, "api/test");
+            request.Headers.TryAddWithoutValidation("Authorization", authorizationHeader);
+
+            var response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
         private static async Task<HttpResponseMessage> TestRequestAsync(
             IBasicAuthorizationProvider basicAuthorizationProvider,
             string username,

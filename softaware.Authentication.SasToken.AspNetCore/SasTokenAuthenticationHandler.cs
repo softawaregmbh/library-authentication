@@ -1,4 +1,4 @@
-﻿using System.Security.Claims;
+using System.Security.Claims;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.Extensions.Logging;
@@ -16,15 +16,23 @@ namespace softaware.Authentication.SasToken.AspNetCore
     {
         protected async override Task<AuthenticateResult> HandleAuthenticateAsync()
         {
-            if (await sasTokenSignatureValidator.ValidateAsync(this.Request.Path, this.Request.Query, CancellationToken.None))
+            var validationResult = await sasTokenSignatureValidator.ValidateWithResultAsync(this.Request.Path, this.Request.Query, this.Context.RequestAborted);
+
+            if (validationResult.IsValid)
             {
                 var identity = new ClaimsIdentity(SasTokenAuthenticationDefaults.AuthenticationType, ClaimTypes.NameIdentifier, ClaimTypes.Role);
 
                 foreach (var kvp in this.Options.ClaimsQueryParameters)
                 {
-                    if (this.Request.Query.TryGetValue(kvp.Value, out var claimValue))
+                    // Claims are only taken from signed query parameters. With AllowAdditionalQueryParameters,
+                    // anyone holding the link could otherwise add unsigned parameters and choose the claim value.
+                    // The lookup ignores case like Request.Query does.
+                    var signedParameter = validationResult.SignedQueryParameters
+                        .FirstOrDefault(p => string.Equals(p.Key, kvp.Value, StringComparison.OrdinalIgnoreCase));
+
+                    if (signedParameter.Key != null)
                     {
-                        identity.AddClaim(new Claim(kvp.Key, claimValue.ToString()));
+                        identity.AddClaim(new Claim(kvp.Key, signedParameter.Value.ToString()));
                     }
                 }
 
