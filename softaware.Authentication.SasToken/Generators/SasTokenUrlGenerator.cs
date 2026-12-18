@@ -54,7 +54,10 @@ namespace softaware.Authentication.SasToken.Generators
 
             if (appendQueryParameters && queryParameters.Any())
             {
-                var queryParametersString = string.Join("&", queryParameters.Select(q => $"{HttpUtility.UrlEncode(q.Key)}={HttpUtility.UrlEncode(q.Value)}"));
+                // Every value is written as its own occurrence of the key, so multi-value parameters keep the values that were signed.
+                var queryParametersString = string.Join("&", queryParameters.SelectMany(q =>
+                    (q.Value.Count == 0 ? new StringValues(string.Empty) : q.Value)
+                        .Select(v => $"{HttpUtility.UrlEncode(q.Key)}={HttpUtility.UrlEncode(v ?? string.Empty)}")));
                 sasQueryString += $"&{queryParametersString}";
             }
 

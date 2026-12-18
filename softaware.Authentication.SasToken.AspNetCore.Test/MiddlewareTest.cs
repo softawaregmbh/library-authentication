@@ -466,6 +466,51 @@ namespace softaware.Authentication.Basic.AspNetCore.Test
         }
 
         /// <summary>
+        /// Claim parameters are looked up without regard to case, like Request.Query, but still only among signed parameters.
+        /// </summary>
+        [Theory]
+        [InlineData(QueryParameterHandlingType.DenyAdditionalQueryParameters)]
+        [InlineData(QueryParameterHandlingType.AllowAdditionalQueryParameters)]
+        public async Task Request_SignedClaimParameterWithDifferentCase_Accepted(QueryParameterHandlingType queryParameterHandlingType)
+        {
+            using var webAppFactory = new TestWebApplicationFactory(
+                new MemoryKeyProvider("key"),
+                new Dictionary<string, string> { [ClaimTypes.NameIdentifier] = "name" });
+            var urlGenerator = webAppFactory.Services.GetRequiredService<SasTokenUrlGenerator>();
+            using var httpClient = webAppFactory.CreateDefaultClient();
+
+            var relativeUrl = "api/test/name" +
+                await urlGenerator.GenerateSasTokenQueryStringAsync(
+                    "/api/test/name",
+                    new Dictionary<string, StringValues> { ["Name"] = "alice" },
+                    DateTime.UtcNow,
+                    DateTime.UtcNow.AddMinutes(5),
+                    queryParameterHandlingType);
+
+            var response = await TestRequestAsync(httpClient, relativeUrl, HttpStatusCode.OK);
+            Assert.Equal("alice", await response.Content.ReadAsStringAsync());
+        }
+
+        /// <summary>
+        /// Parameters with several values are written as separate occurrences, so the URL carries the values that were signed.
+        /// </summary>
+        [Theory]
+        [InlineData(QueryParameterHandlingType.DenyAdditionalQueryParameters)]
+        [InlineData(QueryParameterHandlingType.AllowAdditionalQueryParameters)]
+        public async Task Request_MultiValueParameter_Authorized(QueryParameterHandlingType queryParameterHandlingType)
+        {
+            var relativeUrl = "api/test" + await this.urlGenerator.GenerateSasTokenQueryStringAsync(
+                "/api/test",
+                new Dictionary<string, StringValues> { ["tag"] = new StringValues(["a", "b,c"]) },
+                DateTime.UtcNow,
+                DateTime.UtcNow.AddMinutes(5),
+                queryParameterHandlingType);
+
+            Assert.Contains("&tag=a&tag=b%2cc", relativeUrl);
+            await this.TestRequestAsync(relativeUrl, HttpStatusCode.NoContent);
+        }
+
+        /// <summary>
         /// Builds a query string the way library version 1.x did (sv=1).
         /// </summary>
         private async Task<string> GenerateVersion1QueryStringAsync(

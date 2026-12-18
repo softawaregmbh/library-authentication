@@ -640,7 +640,7 @@ namespace softaware.Authentication.Hmac.AspNetCore.Test
             var client = factory.CreateDefaultClient(
                 new ApiKeyDelegatingHandler("appId", PrimaryKey, hmacHashingMethod, requestBodyHashingMethod, HmacSignatureVersion.V2));
 
-            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("api/test?a=1&b=%2F")).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("api/test?a=1&b=%2F&File=Secret")).StatusCode);
             Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("api/test", new StringContent("test-content"))).StatusCode);
             Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("api/test", null)).StatusCode);
         }
@@ -752,6 +752,149 @@ namespace softaware.Authentication.Hmac.AspNetCore.Test
 
             replayHandler.ReplayNextRequest = true;
             Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("api/test")).StatusCode);
+        }
+
+        #endregion
+
+        #region Review Follow-up Tests
+
+        /// <summary>
+        /// Version 2 keeps the case of path and query, so a signature for "?file=Secret" is not valid for "?file=secret".
+        /// The altered request goes to a second server (own replay cache), so only the signed URI can be the reason for the rejection.
+        /// </summary>
+        [Fact]
+        public async Task Request_SignatureVersion2_QueryCaseChanged_Rejected()
+        {
+            static TestWebApplicationFactory CreateServer() => new(o =>
+            {
+                o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(
+                    new Dictionary<string, string> { { "appId", PrimaryKey } });
+            });
+
+            var client = CreateServer().CreateDefaultClient(
+                new ApiKeyDelegatingHandler("appId", PrimaryKey, HmacHashingMethod.HMACSHA256, RequestBodyHashingMethod.SHA256, HmacSignatureVersion.V2));
+
+            var response = await client.GetAsync("api/test?file=Secret");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, "api/test?file=secret");
+            request.Headers.Authorization = response.RequestMessage.Headers.Authorization;
+
+            var alteredResponse = await CreateServer().CreateClient().SendAsync(request);
+            Assert.Equal(HttpStatusCode.Unauthorized, alteredResponse.StatusCode);
+        }
+
+        /// <summary>
+        /// With version 1, AppIds "app" and "appG" that share a key sign the same bytes for "app" + "GET" and "appG" + "ET".
+        /// The replay cache must recognize the signature regardless of the AppId.
+        /// </summary>
+        [Fact]
+        public async Task Request_SignatureReplayedWithBytesShiftedBetweenAppIdAndMethod_Rejected()
+        {
+            var factory = new TestWebApplicationFactory(o =>
+            {
+                o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(
+                    new Dictionary<string, string> { { "app", PrimaryKey }, { "appG", PrimaryKey } });
+            });
+            var client = factory.CreateDefaultClient(new ApiKeyDelegatingHandler("app", PrimaryKey));
+
+            var response = await client.GetAsync("api/test");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+            // Fields: HMAC method, body method, appId, signature, nonce, timestamp.
+            var fields = response.RequestMessage.Headers.Authorization.Parameter.Split(':');
+            fields[2] = "appG";
+
+            using var request = new HttpRequestMessage(new HttpMethod("ET"), "api/test");
+            request.Headers.Authorization = new AuthenticationHeaderValue(HmacAuthenticationDefaults.AuthenticationScheme, string.Join(":", fields));
+
+            var replayResponse = await factory.CreateClient().SendAsync(request);
+            Assert.Equal(HttpStatusCode.Unauthorized, replayResponse.StatusCode);
+        }
+
+        /// <summary>
+        /// The replay entries must live as long as the timestamp is accepted. With a window of 0 seconds the timestamp is
+        /// accepted for the rest of the current second, so an immediate replay must still be rejected.
+        /// </summary>
+        [Fact]
+        public async Task Request_ZeroSecondWindow_ImmediateReplay_Rejected()
+        {
+            var replayHandler = new ReplayAuthorizationDelegatingHandler();
+            var factory = new TestWebApplicationFactory(o =>
+            {
+                o.MaxRequestAgeInSeconds = 0;
+                o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(
+                    new Dictionary<string, string> { { "appId", PrimaryKey } });
+            });
+            var client = factory.CreateDefaultClient(new ApiKeyDelegatingHandler("appId", PrimaryKey), replayHandler);
+
+            // Start early in a second, so both requests normally fall into the same second.
+            while (DateTimeOffset.UtcNow.Millisecond > 300)
+            {
+                await Task.Delay(20);
+            }
+
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("api/test")).StatusCode);
+
+            replayHandler.ReplayNextRequest = true;
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("api/test")).StatusCode);
+        }
+
+        /// <summary>
+        /// The time window is checked again after the body was read. A request whose body arrives only after the
+        /// window ended must be rejected, otherwise a delayed copy could register after the first copy's entries expired.
+        /// </summary>
+        [Fact]
+        public async Task Request_BodyArrivesAfterTimeWindow_Rejected()
+        {
+            var factory = new TestWebApplicationFactory(o =>
+            {
+                o.MaxRequestAgeInSeconds = 1;
+                o.AuthorizationProvider = new MemoryHmacAuthenticationProvider(
+                    new Dictionary<string, string> { { "appId", PrimaryKey } });
+            });
+            var client = factory.CreateDefaultClient(
+                new ApiKeyDelegatingHandler("appId", PrimaryKey),
+                new SlowBodyDelegatingHandler(TimeSpan.FromSeconds(2.5)));
+
+            var response = await client.PostAsync("api/test", new StringContent("test-content"));
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        /// <summary>
+        /// Sends the (already signed) request body only after a delay.
+        /// </summary>
+        private class SlowBodyDelegatingHandler(TimeSpan delay) : DelegatingHandler
+        {
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                var body = await request.Content.ReadAsByteArrayAsync(cancellationToken);
+                var contentHeaders = request.Content.Headers;
+                request.Content = new SlowContent(body, delay);
+                foreach (var header in contentHeaders)
+                {
+                    request.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
+
+                return await base.SendAsync(request, cancellationToken);
+            }
+
+            private class SlowContent(byte[] body, TimeSpan delay) : HttpContent
+            {
+                protected override async Task SerializeToStreamAsync(System.IO.Stream stream, TransportContext context)
+                {
+                    await stream.WriteAsync(body.AsMemory(0, 1));
+                    await stream.FlushAsync();
+                    await Task.Delay(delay);
+                    await stream.WriteAsync(body.AsMemory(1));
+                }
+
+                protected override bool TryComputeLength(out long length)
+                {
+                    length = body.Length;
+                    return true;
+                }
+            }
         }
 
         #endregion

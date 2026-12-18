@@ -278,7 +278,7 @@ To generate an URL with a Shared Access Signature, inject the `SasTokenUrlGenera
 
 #### Token versions
 
-Since `softaware.Authentication.SasToken` 1.2.0, `SasTokenUrlGenerator` issues version 2 tokens (`sv=2`), whose signature covers exactly one path and one set of query parameters.
+Since `softaware.Authentication.SasToken` 2.0.0, `SasTokenUrlGenerator` issues version 2 tokens (`sv=2`), whose signature covers exactly one path and one set of query parameters.
 Version 1 tokens issued by earlier versions are still accepted until they expire. Servers running an earlier version of the library do not accept version 2 tokens, so update the validating side first if the generating and validating applications are deployed separately.
 
 #### Claims from query parameters

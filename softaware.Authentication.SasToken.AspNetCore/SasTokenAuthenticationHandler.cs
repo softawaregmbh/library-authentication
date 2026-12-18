@@ -26,9 +26,13 @@ namespace softaware.Authentication.SasToken.AspNetCore
                 {
                     // Claims are only taken from signed query parameters. With AllowAdditionalQueryParameters,
                     // anyone holding the link could otherwise add unsigned parameters and choose the claim value.
-                    if (validationResult.SignedQueryParameters.TryGetValue(kvp.Value, out var claimValue))
+                    // The lookup ignores case like Request.Query does.
+                    var signedParameter = validationResult.SignedQueryParameters
+                        .FirstOrDefault(p => string.Equals(p.Key, kvp.Value, StringComparison.OrdinalIgnoreCase));
+
+                    if (signedParameter.Key != null)
                     {
-                        identity.AddClaim(new Claim(kvp.Key, claimValue.ToString()));
+                        identity.AddClaim(new Claim(kvp.Key, signedParameter.Value.ToString()));
                     }
                 }
 

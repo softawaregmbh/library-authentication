@@ -154,23 +154,38 @@ namespace softaware.Authentication.Hmac.AspNetCore
         }
 
         /// <summary>
-        /// Records nonce and signature of an authenticated request. Returns <see langword="false"/> if either was seen before.
+        /// Records nonce and signature of an authenticated request. Returns <see langword="false"/> if either was seen before
+        /// or if the request is no longer within the allowed time window.
         /// </summary>
         /// <remarks>
+        /// <para>
         /// The signature is recorded in addition to the nonce: a request whose signed bytes were already accepted is a replay,
-        /// even if its header fields were split differently. Both entries live until the request timestamp leaves the allowed window.
+        /// even if its header fields were split differently. The signature key does not contain the AppId, because with
+        /// signature version 1 bytes can also be shifted between AppId and HTTP method.
+        /// </para>
+        /// <para>
+        /// The time window is checked again inside the lock, because reading the body can take arbitrarily long: a delayed copy
+        /// must not register after the entries of the first copy expired. Entries are kept until the last second in which the
+        /// timestamp is accepted has ended, so they cannot expire while a replay would still pass the time window check.
+        /// </para>
         /// </remarks>
         private bool TryRegisterRequest(HmacAuthenticationHeaderValues values)
         {
             var nonceKey = NonceCacheKey(values.AppId, values.Nonce);
-            var signatureKey = SignatureCacheKey(values.AppId, values.IncomingSignature);
+            var signatureKey = SignatureCacheKey(values.IncomingSignature);
 
-            var serverTotalSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            var expiration = DateTimeOffset.UtcNow.AddSeconds(
-                Math.Max(0, values.RequestTimeStampSeconds - serverTotalSeconds) + this.Options.MaxRequestAgeInSeconds);
+            // The timestamp is accepted while |now - timestamp| <= MaxRequestAgeInSeconds (whole seconds),
+            // i.e. until the end of second (timestamp + MaxRequestAgeInSeconds). One extra second covers rounding.
+            var expiration = DateTimeOffset.FromUnixTimeSeconds(values.RequestTimeStampSeconds)
+                .AddSeconds(this.Options.MaxRequestAgeInSeconds + 2);
 
             lock (ReplayLock)
             {
+                if (!this.IsWithinAllowedTimeWindow(values.RequestTimeStampSeconds))
+                {
+                    return false;
+                }
+
                 if (memoryCache.TryGetValue(nonceKey, out _) || memoryCache.TryGetValue(signatureKey, out _))
                 {
                     return false;
@@ -356,6 +371,6 @@ namespace softaware.Authentication.Hmac.AspNetCore
 
         private static string NonceCacheKey(string appId, string nonce) => $"HmacAuthHandler_Nonce_{appId}:{nonce}";
 
-        private static string SignatureCacheKey(string appId, byte[] signature) => $"HmacAuthHandler_Signature_{appId}:{Convert.ToBase64String(signature)}";
+        private static string SignatureCacheKey(byte[] signature) => $"HmacAuthHandler_Signature_{Convert.ToBase64String(signature)}";
     }
 }

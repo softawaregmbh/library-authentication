@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Text.RegularExpressions;
 using softaware.Authentication.Hmac.Client;
 
 namespace softaware.Authentication.Hmac
@@ -17,14 +18,35 @@ namespace softaware.Authentication.Hmac
         /// <summary>
         /// Returns the request URI in the form it is signed.
         /// </summary>
+        /// <remarks>
+        /// Version 1 lowercases the whole URI (kept for compatibility). Version 2 lowercases only the case-insensitive
+        /// scheme and host, keeps path and query as they are (so "?file=Secret" and "?file=secret" sign differently),
+        /// and writes the hex digits of percent-escapes in upper case so "%2f" and "%2F" sign the same.
+        /// </remarks>
         public static string GetSignedRequestUri(string absoluteUri, HmacSignatureVersion signatureVersion) => signatureVersion switch
         {
             HmacSignatureVersion.V1 => WebUtility.UrlEncode(absoluteUri.ToLower()),
-            HmacSignatureVersion.V2 => WebUtility.UrlEncode(absoluteUri.ToLowerInvariant()),
+            HmacSignatureVersion.V2 => WebUtility.UrlEncode(NormalizeVersion2Uri(absoluteUri)),
             _ => throw new NotSupportedException($"Signature version {signatureVersion} is not supported."),
         };
 
-        /// <summary>
+        private static string NormalizeVersion2Uri(string absoluteUri)
+        {
+            var schemeEnd = absoluteUri.IndexOf("://", StringComparison.Ordinal);
+            var authorityEnd = schemeEnd < 0 ? 0 : absoluteUri.IndexOfAny(new[] { '/', '?', '#' }, schemeEnd + 3);
+            if (authorityEnd < 0)
+            {
+                authorityEnd = absoluteUri.Length;
+            }
+
+            var schemeAndAuthority = absoluteUri.Substring(0, authorityEnd).ToLowerInvariant();
+            var pathAndQuery = PercentEscape.Replace(absoluteUri.Substring(authorityEnd), m => m.Value.ToUpperInvariant());
+
+            return schemeAndAuthority + pathAndQuery;
+        }
+
+        private static readonly Regex PercentEscape = new("%[0-9a-fA-F]{2}", RegexOptions.CultureInvariant);
+
         /// Returns the string that is signed with HMAC.
         /// </summary>
         /// <remarks>
